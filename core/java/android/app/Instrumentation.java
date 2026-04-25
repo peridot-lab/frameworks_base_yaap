@@ -78,8 +78,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.StringJoiner;
 import java.util.concurrent.TimeoutException;
-
-import com.android.internal.util.yaap.PerAppsPropsUtils;
+import android.security.gameprops.GamePropsSpoofService;
 import com.android.internal.util.yaap.PixelPropsUtils;
 
 /**
@@ -1363,7 +1362,7 @@ public class Instrumentation {
                 .instantiateApplication(cl, className);
         app.attach(context);
         PixelPropsUtils.setProps(context);
-        PerAppsPropsUtils.setProps(context);
+        GamePropsSpoofService.getInstance().applyPerAppSpoofFromContext(context);
         return app;
     }
     
@@ -1383,7 +1382,7 @@ public class Instrumentation {
         Application app = (Application)clazz.newInstance();
         app.attach(context);
         PixelPropsUtils.setProps(context);
-        PerAppsPropsUtils.setProps(context);
+        GamePropsSpoofService.getInstance().applyPerAppSpoofFromContext(context);
         return app;
     }
 
