@@ -34,18 +34,30 @@ import android.os.UserHandle;
 import android.provider.Settings;
 import android.security.pif.PlayIntegritySpoofService;
 import android.security.trickystore.TrickyStoreService;
+import android.util.Base64;
 import android.util.Log;
-
+import com.android.server.security.rkp.DuckRkpManager;
 import com.android.internal.util.yaap.PixelDeviceRepository;
 
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class SpoofManager {
@@ -56,6 +68,7 @@ public class SpoofManager {
             Settings.Secure.SPOOF_TRICKYSTORE_TARGET,
             Settings.Secure.SPOOF_TRICKYSTORE_KEYBOX,
             Settings.Secure.SPOOF_TRICKYSTORE_PATCH,
+            Settings.Secure.SPOOF_DUCK_RKP_ENABLED,
     };
 
     // Spoofing stays off until the user opens Settings for the first time after
@@ -63,6 +76,23 @@ public class SpoofManager {
     // a clean flash wipes /data and the flag with it.
     private static final String ACTIVATED_KEY = "spoof_activated";
     private static final String SETTINGS_PACKAGE = "com.android.settings";
+
+    private static final String TRICKYSTORE_ENABLED_KEY = "spoof_trickystore_enabled";
+
+    private static final long REFRESH_INTERVAL_MS = TimeUnit.HOURS.toMillis(1);
+    // A fresh install has no keybox yet, so don't make it wait a full hour for the
+    // first pass. Retry a few times in case the network isn't up yet, then fall
+    // back to the hourly schedule.
+    private static final long BOOTSTRAP_INITIAL_DELAY_MS = TimeUnit.MINUTES.toMillis(2);
+    private static final long BOOTSTRAP_RETRY_MS = TimeUnit.MINUTES.toMillis(10);
+    private static final int BOOTSTRAP_MAX_RETRIES = 6;
+    private static final long REFRESH_STEP_DEADLINE_MS = TimeUnit.SECONDS.toMillis(20);
+
+    private static final String KEYBOX_SOURCE_KEY = "spoof_trickystore_keybox_source";
+    private static final String KEYBOX_SOURCE_USER = "user";
+    // Change this to whatever keybox mirror you want the hourly refresh to use.
+    private static final String OFFICIAL_KEYBOX_URL =
+            "https://git.evolution-x.org/EvoX/keybox/raw/branch/main/keybox.xml";
 
     private static final String GMS_PACKAGE = "com.google.android.gms";
     private static final String VENDING_PACKAGE = "com.android.vending";
@@ -113,7 +143,10 @@ public class SpoofManager {
             "system_ext", "vendor", "vendor_dlkm",
     };
 
+    private final ExecutorService mNetworkExecutor = Executors.newSingleThreadExecutor();
     private BroadcastReceiver mPackageAddedReceiver;
+    private int mBootstrapRetries;
+    private volatile boolean mTrickyStoreOn = true;
     // Nothing spoof-related runs until the user first opens Settings (after setup):
     // the config getters below return null and GMS is left alone. Set once by
     // enableSpoofing() and persisted in ACTIVATED_KEY.
@@ -129,6 +162,7 @@ public class SpoofManager {
     private ContentResolver mResolver;
     private ContentObserver mObserver;
     private volatile boolean mReady = false;
+    private volatile DuckRkpManager mDuckRkp;
 
     public SpoofManager(Context context) {
         mContext = context;
@@ -140,6 +174,7 @@ public class SpoofManager {
     public void systemReady() {
         mResolver = mContext.getContentResolver();
 
+        mDuckRkp = new DuckRkpManager(mContext, mHandler, this::onDuckRkpChanged);
         for (String key : WATCHED_KEYS) {
             refreshKey(key);
         }
@@ -150,6 +185,15 @@ public class SpoofManager {
                 if (uri == null) return;
                 final String last = uri.getLastPathSegment();
                 if (last == null) return;
+                if (TRICKYSTORE_ENABLED_KEY.equals(last)) {
+                    mTrickyStoreOn = readTrickyStoreOn();
+                    mDuckRkp.onSettingsChanged(true);
+                    return;
+                }
+                if (Settings.Secure.SPOOF_TRICKYSTORE_KEYBOX.equals(last)
+                        || Settings.Secure.SPOOF_DUCK_RKP_ENABLED.equals(last)) {
+                    mDuckRkp.onSettingsChanged(false);
+                }
                 refreshKey(last);
                 if (Settings.Secure.SPOOF_PIF_CONFIG.equals(last)) {
                     onPifConfigChanged();
@@ -161,6 +205,9 @@ public class SpoofManager {
             mResolver.registerContentObserver(
                     Settings.Secure.getUriFor(key), false, mObserver, UserHandle.USER_ALL);
         }
+        mResolver.registerContentObserver(Settings.System.getUriFor(TRICKYSTORE_ENABLED_KEY),
+                false, mObserver, UserHandle.USER_SYSTEM);
+        mTrickyStoreOn = readTrickyStoreOn();
 
         mActivated = Settings.Secure.getIntForUser(
                 mResolver, ACTIVATED_KEY, 0, UserHandle.USER_SYSTEM) != 0;
@@ -188,6 +235,8 @@ public class SpoofManager {
         IntentFilter filter = new IntentFilter(Intent.ACTION_PACKAGE_ADDED);
         filter.addDataScheme("package");
         mContext.registerReceiverAsUser(mPackageAddedReceiver, UserHandle.ALL, filter, null, mHandler);
+
+        if (mActivated) scheduleFirstRefresh();
 
         mReady = true;
         Log.i(TAG, "SpoofManager ready");
@@ -246,7 +295,25 @@ public class SpoofManager {
         TrickyStoreService.getInstance().initialize();
         seedDefaultTargetsIfUnset();
         stagePifPropOverrides(getCached(Settings.Secure.SPOOF_PIF_CONFIG));
+        scheduleFirstRefresh();
         killGmsFamily();
+    }
+
+    /** A device RKP keybox was generated or removed: reload the settings and restart GMS. */
+    private void onDuckRkpChanged() {
+        mHandler.post(() -> {
+            for (String key : WATCHED_KEYS) {
+                refreshKey(key);
+            }
+            if (!mActivated) return;
+            seedDefaultTargetsIfUnset();
+            killGmsFamily();
+        });
+    }
+
+    private boolean isDuckRkpEnabled() {
+        return Settings.Secure.getIntForUser(mResolver, Settings.Secure.SPOOF_DUCK_RKP_ENABLED,
+                0, UserHandle.USER_SYSTEM) != 0;
     }
 
     private void refreshKey(String key) {
@@ -349,6 +416,8 @@ public class SpoofManager {
     private void onPackageAdded(String pkg) {
         if (!mActivated) return;
         if (mResolver == null || TrickyStoreService.XPOSED_PACKAGES.contains(pkg)) return;
+        // With TrickyStore switched off its target list is none of our business.
+        if (!readTrickyStoreOn()) return;
 
         String current = Settings.Secure.getStringForUser(
                 mResolver, Settings.Secure.SPOOF_TRICKYSTORE_TARGET, UserHandle.USER_SYSTEM);
@@ -367,6 +436,170 @@ public class SpoofManager {
         Settings.Secure.putStringForUser(
                 mResolver, Settings.Secure.SPOOF_TRICKYSTORE_TARGET, updated, UserHandle.USER_SYSTEM);
         Log.i(TAG, "Auto-targeted newly installed package: " + pkg);
+    }
+
+    private void scheduleFirstRefresh() {
+        mHandler.postDelayed(this::performScheduledRefresh,
+                isBootstrapPending() ? BOOTSTRAP_INITIAL_DELAY_MS : REFRESH_INTERVAL_MS);
+    }
+
+    /**
+     * Hourly keybox refresh, or sooner while a fresh install is still missing its
+     * keybox. Each network step runs under a hard deadline so a stalled
+     * connection can't stop future ticks from firing.
+     */
+    private void performScheduledRefresh() {
+        if (!mActivated) return;
+        refreshNow();
+        long delay = REFRESH_INTERVAL_MS;
+        if (isBootstrapPending() && mBootstrapRetries < BOOTSTRAP_MAX_RETRIES) {
+            mBootstrapRetries++;
+            delay = BOOTSTRAP_RETRY_MS;
+        }
+        mHandler.postDelayed(this::performScheduledRefresh, delay);
+    }
+
+    /**
+     * True while TrickyStore is on and nothing provides a keybox yet. Reads
+     * Settings directly rather than the cache, which is updated from this same
+     * handler and would still be stale right after a refresh.
+     */
+    private boolean isBootstrapPending() {
+        if (mResolver == null) return false;
+        final String keyboxSource = Settings.Secure.getStringForUser(
+                mResolver, KEYBOX_SOURCE_KEY, UserHandle.USER_SYSTEM);
+        return !isDuckRkpEnabled()
+                && isEmpty(Settings.Secure.getStringForUser(
+                        mResolver, Settings.Secure.SPOOF_TRICKYSTORE_KEYBOX, UserHandle.USER_SYSTEM))
+                && !KEYBOX_SOURCE_USER.equals(keyboxSource)
+                && readTrickyStoreOn();
+    }
+
+    private static boolean isEmpty(String s) {
+        return s == null || s.trim().isEmpty();
+    }
+
+    private boolean readTrickyStoreOn() {
+        return Settings.System.getIntForUser(
+                mResolver, TRICKYSTORE_ENABLED_KEY, 1, UserHandle.USER_SYSTEM) != 0;
+    }
+
+    /** One keybox pass, without touching the hourly schedule. */
+    private void refreshNow() {
+        if (!mActivated) return;
+        try {
+            refreshKeyboxIfStale();
+        } catch (Exception e) {
+            Log.e(TAG, "Keybox refresh failed", e);
+        }
+    }
+
+    /**
+     * Runs [task] on a background executor with a hard wall-clock deadline, so a
+     * stalled DNS/connect can't wedge the shared HandlerThread.
+     */
+    private <T> T runBounded(ExecutorService pool, Callable<T> task) throws Exception {
+        final Future<T> future = pool.submit(task);
+        try {
+            return future.get(REFRESH_STEP_DEADLINE_MS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            throw e;
+        }
+    }
+
+    /**
+     * Fetches the keybox mirror and writes it to Settings.Secure if different from
+     * what's cached. Does no cert parsing of its own, TrickyStoreService
+     * re-validates on every read of SPOOF_TRICKYSTORE_KEYBOX.
+     */
+    private void refreshKeyboxIfStale() throws Exception {
+        if (mResolver == null || !readTrickyStoreOn()) return;
+        if (isDuckRkpEnabled()) {
+            return; // the device generates its own keybox, never overwrite the setting
+        }
+        final String source = Settings.Secure.getStringForUser(
+                mResolver, KEYBOX_SOURCE_KEY, UserHandle.USER_SYSTEM);
+        if (KEYBOX_SOURCE_USER.equals(source)) {
+            return; // user manages their own keybox, never overwrite it
+        }
+
+        final String xml = runBounded(mNetworkExecutor, () -> {
+            HttpURLConnection conn =
+                    (HttpURLConnection) new URL(OFFICIAL_KEYBOX_URL).openConnection();
+            try {
+                conn.setConnectTimeout(10_000);
+                conn.setReadTimeout(10_000);
+                if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) return null;
+                return new String(conn.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            } finally {
+                conn.disconnect();
+            }
+        });
+        if (xml == null || xml.trim().isEmpty()) return;
+        if (!looksLikeKeybox(xml)) {
+            // A captive portal or error page can come back as a 200.
+            Log.w(TAG, "Keybox mirror returned something that is not a keybox, keeping the current one");
+            return;
+        }
+
+        // The stored value is Base64 while the download is raw XML, so compare
+        // decoded XML with decoded XML.
+        final String currentXml = decodeKeyboxXml(getCached(Settings.Secure.SPOOF_TRICKYSTORE_KEYBOX));
+        if (currentXml != null && sha256(currentXml).equals(sha256(xml))) {
+            return; // unchanged
+        }
+
+        final String encoded = Base64.encodeToString(
+                xml.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+        Settings.Secure.putStringForUser(
+                mResolver, Settings.Secure.SPOOF_TRICKYSTORE_KEYBOX, encoded, UserHandle.USER_SYSTEM);
+        killGmsFamily();
+        Log.i(TAG, "Auto-refreshed keybox");
+    }
+
+    /** Keybox XML from a stored value that is either raw XML or Base64 of it; null if neither. */
+    private static String decodeKeyboxXml(String payload) {
+        if (payload == null) return null;
+        final String trimmed = payload.trim();
+        if (trimmed.startsWith("<")) return trimmed;
+        try {
+            final String xml = new String(Base64.decode(trimmed, Base64.DEFAULT),
+                    StandardCharsets.UTF_8).trim();
+            return xml.startsWith("<") ? xml : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private static boolean looksLikeKeybox(String xml) {
+        final String head = xml.substring(0, Math.min(xml.length(), 4096));
+        return xml.trim().startsWith("<") && head.contains("Keybox");
+    }
+
+    private static String sha256(String s) {
+        try {
+            final byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(s.trim().getBytes(StandardCharsets.UTF_8));
+            final StringBuilder sb = new StringBuilder();
+            for (byte b : digest) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return s; // raw comparison fallback, still correct, just heavier
+        }
+    }
+
+    /**
+     * Foreground user, resolved with system identity. Callers of the keybox getter
+     * are attested apps and do not hold INTERACT_ACROSS_USERS.
+     */
+    private static int currentForegroundUserId() {
+        final long token = Binder.clearCallingIdentity();
+        try {
+            return ActivityManager.getCurrentUser();
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
     }
 
     private void killGmsFamily() {
@@ -849,21 +1082,87 @@ public class SpoofManager {
     }
 
     public String getTrickyStoreTarget(int callingUid) {
-        if (!mActivated || !isTrickyStoreCaller(callingUid)) {
+        if (!mActivated || !mTrickyStoreOn || !isTrickyStoreCaller(callingUid)) {
             return null;
         }
         return getCached(Settings.Secure.SPOOF_TRICKYSTORE_TARGET);
     }
 
     public String getTrickyStoreKeyBox(int callingUid) {
-        if (!mActivated || !isTrickyStoreCaller(callingUid)) {
+        if (!mActivated || !mTrickyStoreOn || !isTrickyStoreCaller(callingUid)) {
             return null;
         }
-        return getCached(Settings.Secure.SPOOF_TRICKYSTORE_KEYBOX);
+        if (!canReadTrickyStoreKeybox()) return null;
+        DuckRkpManager duck = mDuckRkp;
+        if (duck == null) return getCached(Settings.Secure.SPOOF_TRICKYSTORE_KEYBOX);
+        long token = Binder.clearCallingIdentity();
+        try {
+            return duck.getKeybox();
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    public DuckRkpManager getDuckRkpManager() {
+        DuckRkpManager duck = mDuckRkp;
+        if (duck == null) throw new IllegalStateException("RKP service is starting");
+        return duck;
+    }
+
+    /**
+     * The keybox holds a signing key, so only system_server and packages that are
+     * actually attested (listed in the target setting and not skipped) may read it.
+     */
+    private boolean canReadTrickyStoreKeybox() {
+        int uid = Binder.getCallingUid();
+        if (uid == android.os.Process.SYSTEM_UID || uid == android.os.Process.ROOT_UID) return true;
+        final int callingUserId = UserHandle.getUserId(uid);
+        if (callingUserId != currentForegroundUserId()
+                && callingUserId != UserHandle.USER_SYSTEM) return false;
+        String[] packages = mContext.getPackageManager().getPackagesForUid(uid);
+        if (packages == null) return false;
+        for (String pkg : packages) {
+            if (TrickyStoreService.XPOSED_PACKAGES.contains(pkg)) return false;
+        }
+        String targets = getCached(Settings.Secure.SPOOF_TRICKYSTORE_TARGET);
+        if (targets == null) return false;
+        boolean allowed = false;
+        try {
+            if (targets.trim().startsWith("[")) {
+                JSONArray entries = new JSONArray(targets);
+                for (int i = 0; i < entries.length(); i++) {
+                    JSONObject entry = entries.getJSONObject(i);
+                    for (String pkg : packages) {
+                        if (pkg.equals(entry.optString("package"))) {
+                            if ("SKIP".equalsIgnoreCase(entry.optString("mode"))) return false;
+                            allowed = true;
+                        }
+                    }
+                }
+            } else {
+                for (String raw : targets.split("\n")) {
+                    String target = raw.trim();
+                    if (target.isEmpty() || target.startsWith("#")) continue;
+                    boolean skipped = target.endsWith("-");
+                    if (skipped || target.endsWith("!") || target.endsWith("?")) {
+                        target = target.substring(0, target.length() - 1).trim();
+                    }
+                    for (String pkg : packages) {
+                        if (pkg.equals(target)) {
+                            if (skipped) return false;
+                            allowed = true;
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            return false;
+        }
+        return allowed;
     }
 
     public String getTrickyStorePatch(int callingUid) {
-        if (!mActivated || !isTrickyStoreCaller(callingUid)) {
+        if (!mActivated || !mTrickyStoreOn || !isTrickyStoreCaller(callingUid)) {
             return null;
         }
         return getCached(Settings.Secure.SPOOF_TRICKYSTORE_PATCH);
