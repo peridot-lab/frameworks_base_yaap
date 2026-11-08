@@ -3388,7 +3388,8 @@ class ActivityStarter {
         TaskFragment newParent = task;
         if (mInTaskFragment != null) {
             int embeddingCheckResult = canEmbedActivity(mInTaskFragment, mStartActivity, task);
-            if (embeddingCheckResult == EMBEDDING_ALLOWED) {
+            if (embeddingCheckResult == EMBEDDING_ALLOWED
+                || com.android.internal.util.yaap.PixelPropsUtils.isSystemLauncher(mCallingUid)) {
                 newParent = mInTaskFragment;
                 mStartActivity.mRequestedLaunchingTaskFragmentToken =
                         mInTaskFragment.getFragmentToken();
