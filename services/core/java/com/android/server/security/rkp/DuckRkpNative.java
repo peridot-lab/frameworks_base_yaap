@@ -41,11 +41,11 @@ import co.nstant.in.cbor.model.DataItem;
 import co.nstant.in.cbor.model.Map;
 import co.nstant.in.cbor.model.SimpleValue;
 import co.nstant.in.cbor.model.UnicodeString;
-import vendor.arcvelle.duckrkp.IDuckRkp;
+import vendor.yaap.duckrkp.IDuckRkp;
 
 final class DuckRkpNative {
     private static final int LIMIT = 0xa000;
-    private static final String SERVICE = "vendor.arcvelle.duckrkp.IDuckRkp/default";
+    private static final String SERVICE = "vendor.yaap.duckrkp.IDuckRkp/default";
 
     private DuckRkpNative() {}
 

@@ -17,7 +17,7 @@
 // with such a backward incompatible change, it has a high risk of breaking
 // later when a module using the interface is updated, e.g., Mainline modules.
 
-package vendor.arcvelle.duckrkp;
+package vendor.yaap.duckrkp;
 @VintfStability
 interface IDuckRkp {
   byte[] request(int backend, in byte[] payload);

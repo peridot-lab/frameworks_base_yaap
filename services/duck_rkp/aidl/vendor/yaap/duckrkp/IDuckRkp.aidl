@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-package vendor.arcvelle.duckrkp;
+package vendor.yaap.duckrkp;
 
 @VintfStability
 interface IDuckRkp {
