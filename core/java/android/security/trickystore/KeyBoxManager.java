@@ -348,18 +348,43 @@ public class KeyBoxManager {
 
     private static void verifyPrivateKey(PrivateKey privateKey, PublicKey publicKey,
             String algorithm) throws Exception {
-        String sigAlgorithm = "EC".equals(algorithm) ? "SHA256withECDSA" : "SHA256withRSA";
+        if (!"EC".equals(algorithm)) {
+            verifyWith(null, privateKey, publicKey, "SHA256withRSA");
+            return;
+        }
+        Exception first;
+        try {
+            // Attempt 1: convert the key to the platform provider and use the default Signature.
+            PrivateKey platformKey = KeyFactory.getInstance("EC").generatePrivate(
+                    new java.security.spec.PKCS8EncodedKeySpec(privateKey.getEncoded()));
+            verifyWith(null, platformKey, publicKey, "SHA256withECDSA");
+            return;
+        } catch (Exception e) {
+            first = e;
+        }
+        // Attempt 2: BC with the public key converted to a BC key.
+        java.security.Provider bc = new BouncyCastleProvider();
+        try {
+            PublicKey bcPublic = KeyFactory.getInstance("EC", bc).generatePublic(
+                    new java.security.spec.X509EncodedKeySpec(publicKey.getEncoded()));
+            verifyWith(bc, privateKey, bcPublic, "SHA256withECDSA");
+        } catch (Exception e) {
+            e.addSuppressed(first);
+            throw e;
+        }
+    }
+
+    private static void verifyWith(java.security.Provider provider, PrivateKey privateKey,
+            PublicKey publicKey, String sigAlgorithm) throws Exception {
         byte[] challenge = new byte[32];
         new SecureRandom().nextBytes(challenge);
-        Signature signer = "EC".equals(algorithm)
-                ? Signature.getInstance(sigAlgorithm, new BouncyCastleProvider())
-                : Signature.getInstance(sigAlgorithm);
+        Signature signer = provider == null ? Signature.getInstance(sigAlgorithm)
+                : Signature.getInstance(sigAlgorithm, provider);
         signer.initSign(privateKey);
         signer.update(challenge);
         byte[] signature = signer.sign();
-        Signature verifier = "EC".equals(algorithm)
-                ? Signature.getInstance(sigAlgorithm, new BouncyCastleProvider())
-                : Signature.getInstance(sigAlgorithm);
+        Signature verifier = provider == null ? Signature.getInstance(sigAlgorithm)
+                : Signature.getInstance(sigAlgorithm, provider);
         verifier.initVerify(publicKey);
         verifier.update(challenge);
         if (!verifier.verify(signature)) {
@@ -393,7 +418,9 @@ public class KeyBoxManager {
             if (!algorithm.equalsIgnoreCase(candidate.getPublicKey().getAlgorithm())) continue;
             try {
                 verifyPrivateKey(privateKey, candidate.getPublicKey(), algorithm);
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                Log.w(TAG, "Key/cert match failed for "
+                        + candidate.getSubjectX500Principal(), e);
                 continue;
             }
             if (leaf != null) {
