@@ -376,6 +376,8 @@ public abstract class AppsFilterBase implements AppsFilterSnapshot {
             "org.omnirom.",
             "com.android.axion.",
             "com.axion.",
+            "com.yaap.",
+            "org.yaap.",
             "com.libremobileos.",
             "com.crdroid.",
             "io.chaldeaprjkt.",
