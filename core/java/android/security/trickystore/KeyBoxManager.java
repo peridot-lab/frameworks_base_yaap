@@ -12,12 +12,9 @@ import com.android.internal.org.bouncycastle.asn1.x9.ECNamedCurveTable;
 import com.android.internal.org.bouncycastle.asn1.x9.X9ECParameters;
 import com.android.internal.org.bouncycastle.asn1.x500.X500Name;
 import com.android.internal.org.bouncycastle.cert.X509CertificateHolder;
-import com.android.internal.org.bouncycastle.crypto.params.ECDomainParameters;
-import com.android.internal.org.bouncycastle.crypto.params.ECPrivateKeyParameters;
-import com.android.internal.org.bouncycastle.jcajce.provider.asymmetric.ec.BCECPrivateKey;
-import com.android.internal.org.bouncycastle.jce.provider.BouncyCastleProvider;
 import com.android.internal.org.bouncycastle.jcajce.provider.asymmetric.ec.KeyFactorySpi.EC;
 import com.android.internal.org.bouncycastle.jcajce.provider.asymmetric.rsa.KeyFactorySpi;
+import com.android.internal.org.bouncycastle.math.ec.ECCurve;
 
 import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserFactory;
@@ -34,6 +31,11 @@ import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
+import java.security.spec.ECFieldFp;
+import java.security.spec.ECParameterSpec;
+import java.security.spec.ECPoint;
+import java.security.spec.ECPrivateKeySpec;
+import java.security.spec.EllipticCurve;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.RSAPrivateCrtKeySpec;
 import java.util.ArrayList;
@@ -351,15 +353,11 @@ public class KeyBoxManager {
         String sigAlgorithm = "EC".equals(algorithm) ? "SHA256withECDSA" : "SHA256withRSA";
         byte[] challenge = new byte[32];
         new SecureRandom().nextBytes(challenge);
-        Signature signer = "EC".equals(algorithm)
-                ? Signature.getInstance(sigAlgorithm, new BouncyCastleProvider())
-                : Signature.getInstance(sigAlgorithm);
+        Signature signer = Signature.getInstance(sigAlgorithm);
         signer.initSign(privateKey);
         signer.update(challenge);
         byte[] signature = signer.sign();
-        Signature verifier = "EC".equals(algorithm)
-                ? Signature.getInstance(sigAlgorithm, new BouncyCastleProvider())
-                : Signature.getInstance(sigAlgorithm);
+        Signature verifier = Signature.getInstance(sigAlgorithm);
         verifier.initVerify(publicKey);
         verifier.update(challenge);
         if (!verifier.verify(signature)) {
@@ -503,11 +501,19 @@ public class KeyBoxManager {
                 ECPrivateKey ecPrivateKey = ECPrivateKey.getInstance(asn1);
                 X9ECParameters ecParams = ECNamedCurveTable.getByOID(
                         (ASN1ObjectIdentifier) ecPrivateKey.getParameters());
-                ECDomainParameters domainParams = new ECDomainParameters(
-                        ecParams.getCurve(), ecParams.getG(), ecParams.getN(), ecParams.getH());
-                ECPrivateKeyParameters privParams = new ECPrivateKeyParameters(
-                        ecPrivateKey.getKey(), domainParams);
-                return new BCECPrivateKey(algorithm, privParams, null);
+                ECCurve curve = ecParams.getCurve();
+                EllipticCurve jceCurve = new EllipticCurve(
+                        new ECFieldFp(((ECCurve.Fp) curve).getQ()),
+                        curve.getA().toBigInteger(),
+                        curve.getB().toBigInteger());
+                ECPoint jceG = new ECPoint(
+                        ecParams.getG().getAffineXCoord().toBigInteger(),
+                        ecParams.getG().getAffineYCoord().toBigInteger());
+                ECParameterSpec ecSpec = new ECParameterSpec(
+                        jceCurve, jceG, ecParams.getN(), ecParams.getH().intValue());
+                ECPrivateKeySpec keySpec = new ECPrivateKeySpec(
+                        ecPrivateKey.getKey(), ecSpec);
+                return KeyFactory.getInstance("EC").generatePrivate(keySpec);
             } catch (Exception e) {
                 PrivateKeyInfo pkInfo = PrivateKeyInfo.getInstance(asn1);
                 return new EC().generatePrivate(pkInfo);
